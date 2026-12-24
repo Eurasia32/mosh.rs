@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU16;
 
 use prost::Message;
 
 use crate::crypto::{NO_TIMESTAMP, Packet, PacketCodec, SessionKey, timestamp_diff, timestamp16};
+use crate::display::Display;
 use crate::error::{MoshError, Result};
 use crate::fragment::{Fragment, FragmentAssembler, Fragmenter};
 use crate::proto::{
@@ -24,10 +26,6 @@ const MAX_SENT_STATES: usize = 4096;
 pub const MAX_UNACKED_INPUT_BYTES: usize = 1024 * 1024;
 /// Maximum number of applied remote states retained for diff baseline lookup.
 const MAX_REMOTE_STATES: usize = 64;
-/// Maximum retained byte stream length per stored remote state snapshot.
-const MAX_REMOTE_STATE_BYTES: usize = 4 * 1024 * 1024;
-/// Terminal reset + clear screen sequence used when reconstructing from a historical baseline.
-const BASELINE_RESET_SEQ: &[u8] = b"\x1b[!p\x1b[2J\x1b[H";
 
 /// Link health snapshot derived from SSP RTT and contact timers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,12 +60,10 @@ struct SentState {
     payload_bytes: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct RemoteState {
-    rendered: Vec<u8>,
-    size: Option<(u16, u16)>,
+    display: Display,
     echo_ack_num: u64,
-    truncated: bool,
 }
 
 /// Pure, I/O-free State Synchronization Protocol (SSP) client engine.
@@ -394,16 +390,10 @@ impl SspEngine {
                 return Ok(events);
             };
 
-            let from_historical_baseline = old_num != self.remote_state_num;
-            if from_historical_baseline && baseline.truncated {
-                // Historical baseline exceeded snapshot retention; cannot reconstruct faithfully.
-                self.dirty = true;
-                return Ok(events);
-            }
-
+            // The server may base a state on one it knows we have rather than on the
+            // one it sent last. Its output is then not for what the terminal shows.
+            let on_shown = old_num == self.remote_state_num;
             let mut next_state = baseline;
-            let mut incremental_events = Vec::new();
-            let mut new_echo_ack = self.echo_ack_num;
 
             if let Some(diff) = inst.diff
                 && !diff.is_empty()
@@ -414,71 +404,46 @@ impl SspEngine {
                         && let Some(bytes) = hb.hoststring
                         && !bytes.is_empty()
                     {
-                        if !next_state.truncated {
-                            if next_state
-                                .rendered
-                                .len()
-                                .checked_add(bytes.len())
-                                .is_some_and(|total| total <= MAX_REMOTE_STATE_BYTES)
-                            {
-                                next_state.rendered.extend_from_slice(&bytes);
-                            } else {
-                                next_state.rendered.clear();
-                                next_state.truncated = true;
-                            }
-                        }
-                        if !from_historical_baseline {
-                            incremental_events.push(SspIncoming::HostBytes(bytes));
+                        next_state.display.draw(&bytes);
+                        if on_shown {
+                            events.push(SspIncoming::HostBytes(bytes));
                         }
                     }
                     if let Some(resize) = host_inst.resize
-                        && let (Some(w), Some(h)) = (resize.width, resize.height)
-                        && w > 0
-                        && h > 0
+                        && let (Some(cols), Some(rows)) =
+                            (dimension(resize.width), dimension(resize.height))
                     {
-                        let cols = w.min(i32::from(u16::MAX)) as u16;
-                        let rows = h.min(i32::from(u16::MAX)) as u16;
-                        next_state.size = Some((cols, rows));
-                        if !from_historical_baseline {
-                            incremental_events.push(SspIncoming::Resize { cols, rows });
+                        next_state.display.resize(cols, rows);
+                        if on_shown {
+                            events.push(SspIncoming::Resize {
+                                cols: cols.get(),
+                                rows: rows.get(),
+                            });
                         }
                     }
                     if let Some(echo) = host_inst.echo_ack
                         && let Some(num) = echo.echo_ack_num
                     {
                         next_state.echo_ack_num = next_state.echo_ack_num.max(num);
-                        if num > new_echo_ack {
-                            new_echo_ack = num;
-                            if !from_historical_baseline {
-                                incremental_events.push(SspIncoming::EchoAck(num));
-                            }
-                        }
                     }
                 }
             }
 
-            if from_historical_baseline {
-                if next_state.truncated {
-                    self.dirty = true;
-                    return Ok(events);
-                }
-                if let Some((cols, rows)) = next_state.size {
+            if !on_shown && let Some(shown) = self.remote_states.get(&self.remote_state_num) {
+                let (cols, rows) = next_state.display.size();
+                if (cols, rows) != shown.display.size() {
                     events.push(SspIncoming::Resize { cols, rows });
                 }
-                let mut reconstructed =
-                    Vec::with_capacity(BASELINE_RESET_SEQ.len() + next_state.rendered.len());
-                reconstructed.extend_from_slice(BASELINE_RESET_SEQ);
-                reconstructed.extend_from_slice(&next_state.rendered);
-                events.push(SspIncoming::HostBytes(reconstructed));
-                if next_state.echo_ack_num > self.echo_ack_num {
-                    new_echo_ack = next_state.echo_ack_num;
-                    events.push(SspIncoming::EchoAck(new_echo_ack));
+                let output = next_state.display.since(&shown.display);
+                if !output.is_empty() {
+                    events.push(SspIncoming::HostBytes(output));
                 }
-            } else {
-                events.extend(incremental_events);
+            }
+            if next_state.echo_ack_num > self.echo_ack_num {
+                self.echo_ack_num = next_state.echo_ack_num;
+                events.push(SspIncoming::EchoAck(self.echo_ack_num));
             }
 
-            self.echo_ack_num = new_echo_ack;
             self.remote_state_num = new_num;
             self.remote_states.insert(new_num, next_state);
             self.enforce_remote_state_cap();
@@ -632,6 +597,11 @@ impl SspEngine {
         }
         timestamp16(u64::from(remote_ts) + dwell)
     }
+}
+
+fn dimension(value: Option<i32>) -> Option<NonZeroU16> {
+    let value = value.filter(|&v| v > 0)?;
+    NonZeroU16::new(u16::try_from(value).unwrap_or(u16::MAX))
 }
 
 #[cfg(test)]
@@ -843,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_baseline_reconstructs_and_missing_baseline_is_rejected() {
+    fn historical_baseline_redraws_what_differs_and_missing_baseline_is_rejected() {
         let key = SessionKey::from_bytes([0x42; 16]);
         let mut engine = SspEngine::new(&key);
         let mut server_codec = PacketCodec::new(&key, Direction::ToClient, Direction::ToServer);
@@ -859,20 +829,28 @@ mod tests {
         let ev2 = engine.handle_datagram(&p2, 20).unwrap();
         assert_eq!(ev2, vec![SspIncoming::HostBytes(b"B".to_vec())]);
 
-        // Diff based on historical state 1 -> 3 ("C"): must reconstruct from state 1 ("A" + "C")
-        // with terminal reset, excluding state 2's "B".
+        // Diff based on historical state 1 -> 3 ("C"): what is on screen ("AB") becomes "AC".
         let p3 = seal_server_diff(&mut server_codec, &mut server_frag, 1, 3, 1, b"C", 30);
         let ev3 = engine.handle_datagram(&p3, 30).unwrap();
-        let mut expected = BASELINE_RESET_SEQ.to_vec();
-        expected.extend_from_slice(b"AC");
-        assert_eq!(ev3, vec![SspIncoming::HostBytes(expected)]);
+        let [SspIncoming::HostBytes(output)] = ev3.as_slice() else {
+            panic!("{ev3:?}");
+        };
+        assert!(!output.windows(2).any(|w| w == b"2J"), "{output:?}");
+        let mut terminal = vt100::Parser::default();
+        terminal.process(b"AB");
+        terminal.process(output);
+        assert_eq!(terminal.screen().contents().trim_end(), "AC");
+
+        // One that adds nothing to what is on screen draws nothing.
+        let p4 = seal_server_diff(&mut server_codec, &mut server_frag, 1, 4, 1, b"C", 35);
+        assert_eq!(engine.handle_datagram(&p4, 35).unwrap(), vec![]);
 
         // State 0 was pruned by `throwaway_num = 1`; a subsequent diff naming `old_num = 0`
         // must NOT be applied blindly.
-        let p_stale0 = seal_server_diff(&mut server_codec, &mut server_frag, 0, 4, 1, b"BAD", 40);
+        let p_stale0 = seal_server_diff(&mut server_codec, &mut server_frag, 0, 5, 1, b"BAD", 40);
         let ev4 = engine.handle_datagram(&p_stale0, 40).unwrap();
         assert!(ev4.is_empty());
-        assert_eq!(engine.remote_state_num, 3);
+        assert_eq!(engine.remote_state_num, 4);
         assert_eq!(engine.next_deadline_ms(40), 40);
 
         // An unknown future baseline (e.g. `old_num = 99`) must also be rejected.
@@ -880,6 +858,6 @@ mod tests {
             seal_server_diff(&mut server_codec, &mut server_frag, 99, 100, 1, b"NO", 50);
         let ev5 = engine.handle_datagram(&p_missing, 50).unwrap();
         assert!(ev5.is_empty());
-        assert_eq!(engine.remote_state_num, 3);
+        assert_eq!(engine.remote_state_num, 4);
     }
 }
