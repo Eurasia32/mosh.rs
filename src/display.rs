@@ -1,5 +1,7 @@
 //! What a server state looks like on a terminal.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::num::NonZeroU16;
 
 use vt100::{Parser, Screen};
@@ -22,9 +24,20 @@ pub(crate) struct Display {
     extras: Extras,
 }
 
+/// Modes `mosh-server` sets and [`Screen`] does not know: reverse video, two
+/// kinds of mouse reports, and focus reports. One left on after its program has
+/// gone types those into the shell.
+const OTHER_MODES: [u16; 4] = [5, 1001, 1004, 1015];
+
+/// What stands for U+FFFD, a character of any other kind that is not in use:
+/// [`Screen`] leaves that one out, and the rest of its line is a cell off.
+const REPLACEMENT: char = '\u{10fffd}';
+
 /// What a terminal is told that is no part of its screen.
 #[derive(Clone, Default)]
 struct Extras {
+    /// Those of [`OTHER_MODES`] that are on.
+    modes: BTreeSet<u16>,
     bells: u64,
     icon: Option<Vec<u8>>,
     title: Option<Vec<u8>>,
@@ -46,6 +59,43 @@ impl vt100::Callbacks for Extras {
 
     fn copy_to_clipboard(&mut self, _: &mut Screen, selection: &[u8], data: &[u8]) {
         self.clipboard = Some((selection.to_vec(), data.to_vec()));
+    }
+
+    fn unhandled_csi(
+        &mut self,
+        _: &mut Screen,
+        i1: Option<u8>,
+        _: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if i1 != Some(b'?') || !matches!(c, 'h' | 'l') {
+            return;
+        }
+        for mode in params.iter().filter_map(|p| p.first()) {
+            if !OTHER_MODES.contains(mode) {
+                continue;
+            }
+            if c == 'h' {
+                self.modes.insert(*mode);
+            } else {
+                self.modes.remove(mode);
+            }
+        }
+    }
+
+    /// A title with a `;` in it, which the parser takes for a separator.
+    fn unhandled_osc(&mut self, screen: &mut Screen, params: &[&[u8]]) {
+        let [command, text @ ..] = params else {
+            return;
+        };
+        let text = text.join(&b';');
+        if matches!(*command, b"0" | b"1") {
+            self.set_window_icon_name(screen, &text);
+        }
+        if matches!(*command, b"0" | b"2") {
+            self.set_window_title(screen, &text);
+        }
     }
 }
 
@@ -76,21 +126,30 @@ impl Display {
         let extras = std::mem::take(&mut self.extras);
         let mut parser = Parser::new_with_callbacks(rows, cols, 0, extras);
         std::mem::swap(parser.screen_mut(), &mut self.screen);
-        parser.process(output);
+        parser.process(&replace(output, '\u{fffd}', REPLACEMENT));
         std::mem::swap(parser.screen_mut(), &mut self.screen);
         self.extras = std::mem::take(parser.callbacks_mut());
     }
 
     /// The output that makes a terminal showing `shown` show this.
     pub(crate) fn since(&self, shown: &Self) -> Vec<u8> {
-        let mut output = if self.size() == shown.size() {
+        let output = if self.size() == shown.size() {
             self.screen.state_diff(&shown.screen)
         } else {
-            self.screen.state_formatted()
-        }
-        .into_bytes();
+            // The second part for what is off now: the first tells what is on.
+            self.screen.state_formatted() + &self.screen.input_mode_diff(&shown.screen)
+        };
+        let mut output = replace(output.as_bytes(), REPLACEMENT, '\u{fffd}').into_owned();
 
         let (extras, shown) = (&self.extras, &shown.extras);
+        for mode in extras.modes.symmetric_difference(&shown.modes) {
+            let set = if extras.modes.contains(mode) {
+                'h'
+            } else {
+                'l'
+            };
+            output.extend_from_slice(format!("\x1b[?{mode}{set}").as_bytes());
+        }
         let mut osc = |command: &[u8], args: &[&[u8]]| {
             output.extend_from_slice(b"\x1b]");
             output.extend_from_slice(command);
@@ -127,6 +186,27 @@ impl Display {
         }
         output
     }
+}
+
+fn replace(text: &[u8], from: char, to: char) -> Cow<'_, [u8]> {
+    let (mut a, mut b) = ([0; 4], [0; 4]);
+    let (from, to) = (from.encode_utf8(&mut a), to.encode_utf8(&mut b));
+    let finds = |at: usize| text[at..].starts_with(from.as_bytes());
+    let Some(first) = (0..text.len()).find(|&at| finds(at)) else {
+        return Cow::Borrowed(text);
+    };
+    let mut out = text[..first].to_vec();
+    let mut at = first;
+    while at < text.len() {
+        if finds(at) {
+            out.extend_from_slice(to.as_bytes());
+            at += from.len();
+        } else {
+            out.push(text[at]);
+            at += 1;
+        }
+    }
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -193,6 +273,48 @@ mod tests {
         assert_eq!(next.since(&base).last(), Some(&b'\x07'));
         next.draw(b"\x07");
         assert!(next.since(&shown).ends_with(b"\x07\x07"));
+    }
+
+    #[test]
+    fn modes_the_screen_does_not_know_are_told() {
+        let shown = drawn(b"\x1b[?1004h\x1b[?5h");
+        let next = drawn(b"\x1b[?5;1015h");
+        assert_eq!(next.since(&shown), b"\x1b[?1004l\x1b[?1015h");
+        assert_eq!(shown.since(&next), b"\x1b[?1004h\x1b[?1015l");
+        assert!(shown.since(&shown).is_empty());
+    }
+
+    #[test]
+    fn a_title_may_have_semicolons() {
+        let shown = drawn(b"\x1b]0;~\x07");
+        let next = drawn(b"\x1b]0;cd x; make; ls\x07");
+        assert_eq!(next.since(&shown), b"\x1b]0;cd x; make; ls\x07");
+        assert_eq!(shown.since(&next), b"\x1b]0;~\x07");
+    }
+
+    /// As the server draws each byte that is no UTF-8.
+    #[test]
+    fn a_replacement_character_has_its_cell() {
+        let base = drawn(b"");
+        let mut next = base.clone();
+        next.draw("caf\u{fffd}.txt".as_bytes());
+        assert_eq!(next.screen.cursor_position(), (0, 8));
+        let output = String::from_utf8(next.since(&base)).unwrap();
+        assert!(output.contains("caf\u{fffd}.txt"), "{output:?}");
+    }
+
+    #[test]
+    fn a_mode_that_ends_with_a_resize_ends() {
+        let shown = drawn(b"\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[4 q");
+        let mut next = drawn(b"");
+        next.resize(100.try_into().unwrap(), 30.try_into().unwrap());
+        let mut terminal = shown.clone();
+        terminal.resize(100.try_into().unwrap(), 30.try_into().unwrap());
+        terminal.draw(&next.since(&shown));
+        assert_eq!(
+            terminal.screen.input_mode_formatted(),
+            next.screen.input_mode_formatted()
+        );
     }
 
     #[test]
