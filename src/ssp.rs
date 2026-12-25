@@ -400,6 +400,16 @@ impl SspEngine {
             {
                 let host_msg = HostMessage::decode(diff.as_slice())?;
                 for host_inst in host_msg.instruction {
+                    if let Some(resize) = host_inst.resize
+                        && let (Some(cols), Some(rows)) =
+                            (dimension(resize.width), dimension(resize.height))
+                    {
+                        next_state.display.resize(cols, rows);
+                        if on_shown {
+                            let (cols, rows) = next_state.display.size();
+                            events.push(SspIncoming::Resize { cols, rows });
+                        }
+                    }
                     if let Some(hb) = host_inst.host_bytes
                         && let Some(bytes) = hb.hoststring
                         && !bytes.is_empty()
@@ -407,18 +417,6 @@ impl SspEngine {
                         next_state.display.draw(&bytes);
                         if on_shown {
                             events.push(SspIncoming::HostBytes(bytes));
-                        }
-                    }
-                    if let Some(resize) = host_inst.resize
-                        && let (Some(cols), Some(rows)) =
-                            (dimension(resize.width), dimension(resize.height))
-                    {
-                        next_state.display.resize(cols, rows);
-                        if on_shown {
-                            events.push(SspIncoming::Resize {
-                                cols: cols.get(),
-                                rows: rows.get(),
-                            });
                         }
                     }
                     if let Some(echo) = host_inst.echo_ack
@@ -859,5 +857,223 @@ mod tests {
         let ev5 = engine.handle_datagram(&p_missing, 50).unwrap();
         assert!(ev5.is_empty());
         assert_eq!(engine.remote_state_num, 4);
+    }
+
+    #[test]
+    fn resize_is_clamped_consistently_and_applied_before_host_bytes_in_same_instruction() {
+        use crate::proto::ResizeMessage;
+
+        let key = SessionKey::from_bytes([0x55; 16]);
+        let mut engine = SspEngine::new(&key);
+        let mut server_codec = PacketCodec::new(&key, Direction::ToClient, Direction::ToServer);
+        let mut server_frag = Fragmenter::default();
+
+        let seal_host_msg = |codec: &mut PacketCodec,
+                             frag: &mut Fragmenter,
+                             old_num: u64,
+                             new_num: u64,
+                             msg: HostMessage,
+                             ts_ms: u64| {
+            let inst = TransportInstruction {
+                protocol_version: Some(PROTOCOL_VERSION),
+                old_num: Some(old_num),
+                new_num: Some(new_num),
+                ack_num: Some(0),
+                throwaway_num: Some(0),
+                diff: Some(msg.encode_to_vec()),
+                chaff: None,
+            };
+            let frags = frag.split(&compress_instruction(&inst).unwrap()).unwrap();
+            assert_eq!(frags.len(), 1);
+            codec
+                .seal(
+                    timestamp16(ts_ms),
+                    NO_TIMESTAMP,
+                    &frags[0].encode().unwrap(),
+                )
+                .unwrap()
+        };
+
+        // Combined resize + host_bytes in one HostInstruction on `on_shown == true`:
+        // resize must be applied before host_bytes and emitted with clamped dimensions.
+        let combined = HostMessage {
+            instruction: vec![HostInstruction {
+                host_bytes: Some(HostBytes {
+                    hoststring: Some(b"\x1b[30;100HZ".to_vec()),
+                }),
+                resize: Some(ResizeMessage {
+                    width: Some(100),
+                    height: Some(30),
+                }),
+                echo_ack: None,
+            }],
+        };
+        let p1 = seal_host_msg(&mut server_codec, &mut server_frag, 0, 1, combined, 10);
+        let ev1 = engine.handle_datagram(&p1, 10).unwrap();
+        assert_eq!(
+            ev1,
+            vec![
+                SspIncoming::Resize {
+                    cols: 100,
+                    rows: 30,
+                },
+                SspIncoming::HostBytes(b"\x1b[30;100HZ".to_vec()),
+            ]
+        );
+        // Verify `Z` actually landed at (row=29, col=99) inside the resized display (not clipped to 80x24).
+        let state1_display = &engine.remote_states[&1].display;
+        assert_eq!(state1_display.size(), (100, 30));
+        let mut blank_100x30 = Display::default();
+        blank_100x30.resize(100.try_into().unwrap(), 30.try_into().unwrap());
+        let mut replay = vt100::Parser::new(30.try_into().unwrap(), 100.try_into().unwrap(), 0);
+        replay.process(&state1_display.since(&blank_100x30));
+        assert_eq!(replay.screen().cell(29, 99).unwrap().contents(), "Z");
+
+        // Oversized resize on `!on_shown` (based on state 0 while state 1 is 100x30)
+        // must emit the clamped `display.size()` rather than the raw wire dimensions.
+        let huge_historical = HostMessage {
+            instruction: vec![HostInstruction {
+                host_bytes: None,
+                resize: Some(ResizeMessage {
+                    width: Some(5000),
+                    height: Some(5000),
+                }),
+                echo_ack: None,
+            }],
+        };
+        let p2 = seal_host_msg(
+            &mut server_codec,
+            &mut server_frag,
+            0,
+            2,
+            huge_historical,
+            20,
+        );
+        let ev2 = engine.handle_datagram(&p2, 20).unwrap();
+        let (clamped_cols, clamped_rows) = engine.remote_states[&2].display.size();
+        assert!(u32::from(clamped_cols) * u32::from(clamped_rows) <= 100_000);
+        assert_eq!(
+            ev2.first(),
+            Some(&SspIncoming::Resize {
+                cols: clamped_cols,
+                rows: clamped_rows,
+            })
+        );
+
+        // Oversized resize on `on_shown == true` must emit the exact same clamped size.
+        let huge_direct = HostMessage {
+            instruction: vec![HostInstruction {
+                host_bytes: None,
+                resize: Some(ResizeMessage {
+                    width: Some(5000),
+                    height: Some(5000),
+                }),
+                echo_ack: None,
+            }],
+        };
+        let p3 = seal_host_msg(&mut server_codec, &mut server_frag, 2, 3, huge_direct, 30);
+        let ev3 = engine.handle_datagram(&p3, 30).unwrap();
+        assert_eq!(
+            engine.remote_states[&3].display.size(),
+            (clamped_cols, clamped_rows)
+        );
+        assert_eq!(
+            ev3,
+            vec![SspIncoming::Resize {
+                cols: clamped_cols,
+                rows: clamped_rows,
+            }]
+        );
+    }
+
+    #[test]
+    fn historical_echo_ack_only_update_does_not_falsely_suppress_predictions() {
+        use crate::predict::{PredictionEngine, PredictionMode};
+
+        let key = SessionKey::from_bytes([0x66; 16]);
+        let mut ssp = SspEngine::new(&key);
+        let mut pred = PredictionEngine::new(PredictionMode::Always, 80, 24);
+        let mut server_codec = PacketCodec::new(&key, Direction::ToClient, Direction::ToServer);
+        let mut server_frag = Fragmenter::default();
+
+        let s1 = ssp.queue_keystroke(b"a".to_vec()).unwrap().unwrap();
+        pred.on_user_input(s1, b"a", 10);
+        let _ = ssp.poll_transmit(10).unwrap();
+
+        let s2 = ssp.queue_keystroke(b"b".to_vec()).unwrap().unwrap();
+        pred.on_user_input(s2, b"b", 20);
+        let _ = ssp.poll_transmit(20).unwrap();
+
+        let seal = |codec: &mut PacketCodec,
+                    frag: &mut Fragmenter,
+                    old_num: u64,
+                    new_num: u64,
+                    bytes: &[u8],
+                    echo_ack: u64,
+                    ts_ms: u64| {
+            let host_msg = HostMessage {
+                instruction: vec![
+                    HostInstruction {
+                        host_bytes: Some(HostBytes {
+                            hoststring: Some(bytes.to_vec()),
+                        }),
+                        resize: None,
+                        echo_ack: None,
+                    },
+                    HostInstruction {
+                        host_bytes: None,
+                        resize: None,
+                        echo_ack: Some(EchoAck {
+                            echo_ack_num: Some(echo_ack),
+                        }),
+                    },
+                ],
+            };
+            let inst = TransportInstruction {
+                protocol_version: Some(PROTOCOL_VERSION),
+                old_num: Some(old_num),
+                new_num: Some(new_num),
+                ack_num: Some(s2),
+                throwaway_num: Some(0),
+                diff: Some(host_msg.encode_to_vec()),
+                chaff: None,
+            };
+            let frags = frag.split(&compress_instruction(&inst).unwrap()).unwrap();
+            codec
+                .seal(
+                    timestamp16(ts_ms),
+                    NO_TIMESTAMP,
+                    &frags[0].encode().unwrap(),
+                )
+                .unwrap()
+        };
+
+        // Server state 0 -> 1 echoes "ab" and confirms s1.
+        let p1 = seal(&mut server_codec, &mut server_frag, 0, 1, b"ab", s1, 30);
+        for ev in ssp.handle_datagram(&p1, 30).unwrap() {
+            match ev {
+                SspIncoming::HostBytes(b) => pred.on_host_bytes(&b),
+                SspIncoming::EchoAck(n) => pred.on_echo_ack(n),
+                _ => {}
+            }
+        }
+
+        // Server state 0 -> 2 (historical baseline 0) still shows "ab" and now confirms s2:
+        // `since()` produces 0 bytes so only EchoAck(s2) is emitted.
+        let p2 = seal(&mut server_codec, &mut server_frag, 0, 2, b"ab", s2, 40);
+        let ev2 = ssp.handle_datagram(&p2, 40).unwrap();
+        assert_eq!(ev2, vec![SspIncoming::EchoAck(s2)]);
+        for ev in ev2 {
+            if let SspIncoming::EchoAck(n) = ev {
+                pred.on_echo_ack(n);
+            }
+        }
+
+        // Subsequent printable input must still be predicted (not falsely suppressed).
+        let s3 = ssp.queue_keystroke(b"c".to_vec()).unwrap().unwrap();
+        pred.on_user_input(s3, b"c", 50);
+        let overlay = pred.overlay(50, None);
+        assert_eq!(overlay.cells.len(), 1);
+        assert_eq!(overlay.cells[0].ch, 'c');
     }
 }

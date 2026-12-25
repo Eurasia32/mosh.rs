@@ -1,13 +1,15 @@
 //! What a server state looks like on a terminal.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::num::NonZeroU16;
+use std::sync::Arc;
 
 use vt100::{Parser, Screen};
 
 /// The most cells a side of a display has here, whatever size a server names.
 const MAX_SIDE: NonZeroU16 = NonZeroU16::new(1000).unwrap();
+/// The most cells a display holds across its grid, bounding memory across retained snapshots.
+const MAX_CELLS: u32 = 100_000;
 
 /// A server state as drawn, and what else its output has said.
 ///
@@ -33,15 +35,21 @@ const OTHER_MODES: [u16; 4] = [5, 1001, 1004, 1015];
 /// [`Screen`] leaves that one out, and the rest of its line is a cell off.
 const REPLACEMENT: char = '\u{10fffd}';
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Clipboard {
+    selection: Arc<[u8]>,
+    data: Arc<[u8]>,
+}
+
 /// What a terminal is told that is no part of its screen.
 #[derive(Clone, Default)]
 struct Extras {
-    /// Those of [`OTHER_MODES`] that are on.
-    modes: BTreeSet<u16>,
+    /// Bitmask of [`OTHER_MODES`] that are on (bit `i` corresponds to `OTHER_MODES[i]`).
+    modes: u8,
     bells: u64,
-    icon: Option<Vec<u8>>,
-    title: Option<Vec<u8>>,
-    clipboard: Option<(Vec<u8>, Vec<u8>)>,
+    icon: Option<Arc<[u8]>>,
+    title: Option<Arc<[u8]>>,
+    clipboard: Option<Clipboard>,
 }
 
 impl vt100::Callbacks for Extras {
@@ -50,15 +58,18 @@ impl vt100::Callbacks for Extras {
     }
 
     fn set_window_icon_name(&mut self, _: &mut Screen, name: &[u8]) {
-        self.icon = Some(name.to_vec());
+        self.icon = Some(restore_replacement(name));
     }
 
     fn set_window_title(&mut self, _: &mut Screen, title: &[u8]) {
-        self.title = Some(title.to_vec());
+        self.title = Some(restore_replacement(title));
     }
 
     fn copy_to_clipboard(&mut self, _: &mut Screen, selection: &[u8], data: &[u8]) {
-        self.clipboard = Some((selection.to_vec(), data.to_vec()));
+        self.clipboard = Some(Clipboard {
+            selection: restore_replacement(selection),
+            data: restore_replacement(data),
+        });
     }
 
     fn unhandled_csi(
@@ -73,28 +84,31 @@ impl vt100::Callbacks for Extras {
             return;
         }
         for mode in params.iter().filter_map(|p| p.first()) {
-            if !OTHER_MODES.contains(mode) {
+            let Some(idx) = OTHER_MODES.iter().position(|m| m == mode) else {
                 continue;
-            }
+            };
             if c == 'h' {
-                self.modes.insert(*mode);
+                self.modes |= 1 << idx;
             } else {
-                self.modes.remove(mode);
+                self.modes &= !(1 << idx);
             }
         }
     }
 
     /// A title with a `;` in it, which the parser takes for a separator.
-    fn unhandled_osc(&mut self, screen: &mut Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, _: &mut Screen, params: &[&[u8]]) {
         let [command, text @ ..] = params else {
             return;
         };
-        let text = text.join(&b';');
+        if !matches!(*command, b"0" | b"1" | b"2") {
+            return;
+        }
+        let restored = restore_replacement(&text.join(&b';'));
         if matches!(*command, b"0" | b"1") {
-            self.set_window_icon_name(screen, &text);
+            self.icon = Some(Arc::clone(&restored));
         }
         if matches!(*command, b"0" | b"2") {
-            self.set_window_title(screen, &text);
+            self.title = Some(restored);
         }
     }
 }
@@ -117,7 +131,8 @@ impl Display {
     }
 
     pub(crate) fn resize(&mut self, cols: NonZeroU16, rows: NonZeroU16) {
-        self.screen.set_size(rows.min(MAX_SIDE), cols.min(MAX_SIDE));
+        let (cols, rows) = clamp_size(cols, rows);
+        self.screen.set_size(rows, cols);
     }
 
     /// Draws `output`, whole escape sequences, on this.
@@ -133,23 +148,32 @@ impl Display {
 
     /// The output that makes a terminal showing `shown` show this.
     pub(crate) fn since(&self, shown: &Self) -> Vec<u8> {
-        let output = if self.size() == shown.size() {
+        let mut output = Vec::new();
+        let (extras, shown_extras) = (&self.extras, &shown.extras);
+
+        // Disable mutually exclusive modes (e.g. ?1015, ?1001) before `screen`
+        // enables replacements (e.g. ?1006, ?1002).
+        let disabled_modes = shown_extras.modes & !extras.modes;
+        for (idx, mode) in OTHER_MODES.iter().enumerate() {
+            if disabled_modes & (1 << idx) != 0 {
+                output.extend_from_slice(format!("\x1b[?{mode}l").as_bytes());
+            }
+        }
+
+        let screen_diff = if self.size() == shown.size() {
             self.screen.state_diff(&shown.screen)
         } else {
-            // The second part for what is off now: the first tells what is on.
-            self.screen.state_formatted() + &self.screen.input_mode_diff(&shown.screen)
+            self.screen.contents_formatted() + &self.screen.input_mode_diff(&shown.screen)
         };
-        let mut output = replace(output.as_bytes(), REPLACEMENT, '\u{fffd}').into_owned();
+        output.extend_from_slice(&replace(screen_diff.as_bytes(), REPLACEMENT, '\u{fffd}'));
 
-        let (extras, shown) = (&self.extras, &shown.extras);
-        for mode in extras.modes.symmetric_difference(&shown.modes) {
-            let set = if extras.modes.contains(mode) {
-                'h'
-            } else {
-                'l'
-            };
-            output.extend_from_slice(format!("\x1b[?{mode}{set}").as_bytes());
+        let enabled_modes = extras.modes & !shown_extras.modes;
+        for (idx, mode) in OTHER_MODES.iter().enumerate() {
+            if enabled_modes & (1 << idx) != 0 {
+                output.extend_from_slice(format!("\x1b[?{mode}h").as_bytes());
+            }
         }
+
         let mut osc = |command: &[u8], args: &[&[u8]]| {
             output.extend_from_slice(b"\x1b]");
             output.extend_from_slice(command);
@@ -159,33 +183,65 @@ impl Display {
             }
             output.push(b'\x07');
         };
-        let icon = extras.icon.as_ref().filter(|_| extras.icon != shown.icon);
+        let icon = extras
+            .icon
+            .as_ref()
+            .filter(|_| extras.icon != shown_extras.icon);
         let title = extras
             .title
             .as_ref()
-            .filter(|_| extras.title != shown.title);
+            .filter(|_| extras.title != shown_extras.title);
         if let Some(both) = icon
             && icon == title
         {
-            osc(b"0", &[both]);
+            osc(b"0", &[both.as_ref()]);
         } else {
             if let Some(icon) = icon {
-                osc(b"1", &[icon]);
+                osc(b"1", &[icon.as_ref()]);
             }
             if let Some(title) = title {
-                osc(b"2", &[title]);
+                osc(b"2", &[title.as_ref()]);
             }
         }
-        if let Some((selection, data)) = &extras.clipboard
-            && extras.clipboard != shown.clipboard
+        if let Some(clipboard) = &extras.clipboard
+            && extras.clipboard != shown_extras.clipboard
         {
-            osc(b"52", &[selection, data]);
+            osc(
+                b"52",
+                &[clipboard.selection.as_ref(), clipboard.data.as_ref()],
+            );
         }
-        if extras.bells > shown.bells {
+        if extras.bells > shown_extras.bells {
             output.push(b'\x07');
         }
         output
     }
+}
+
+fn clamp_size(cols: NonZeroU16, rows: NonZeroU16) -> (NonZeroU16, NonZeroU16) {
+    let cols = cols.min(MAX_SIDE).get();
+    let rows = rows.min(MAX_SIDE).get();
+    let area = u32::from(cols) * u32::from(rows);
+    if area <= MAX_CELLS {
+        return (
+            NonZeroU16::new(cols).unwrap(),
+            NonZeroU16::new(rows).unwrap(),
+        );
+    }
+    let scale = (f64::from(MAX_CELLS) / f64::from(area)).sqrt();
+    let cols = ((f64::from(cols) * scale) as u16)
+        .max(1)
+        .min(MAX_SIDE.get());
+    let max_rows = (MAX_CELLS / u32::from(cols)).min(u32::from(MAX_SIDE.get())) as u16;
+    let rows = ((f64::from(rows) * scale) as u16).max(1).min(max_rows);
+    (
+        NonZeroU16::new(cols).unwrap(),
+        NonZeroU16::new(rows).unwrap(),
+    )
+}
+
+fn restore_replacement(bytes: &[u8]) -> Arc<[u8]> {
+    Arc::from(replace(bytes, REPLACEMENT, '\u{fffd}').as_ref())
 }
 
 fn replace(text: &[u8], from: char, to: char) -> Cow<'_, [u8]> {
@@ -280,8 +336,115 @@ mod tests {
         let shown = drawn(b"\x1b[?1004h\x1b[?5h");
         let next = drawn(b"\x1b[?5;1015h");
         assert_eq!(next.since(&shown), b"\x1b[?1004l\x1b[?1015h");
-        assert_eq!(shown.since(&next), b"\x1b[?1004h\x1b[?1015l");
+        assert_eq!(shown.since(&next), b"\x1b[?1015l\x1b[?1004h");
         assert!(shown.since(&shown).is_empty());
+    }
+
+    #[test]
+    fn other_mode_disable_precedes_screen_mode_enable() {
+        let urxvt = drawn(b"\x1b[?1002h\x1b[?1015h");
+        let sgr = drawn(b"\x1b[?1002h\x1b[?1006h");
+        assert_eq!(sgr.since(&urxvt), b"\x1b[?1015l\x1b[?1006h");
+        assert_eq!(urxvt.since(&sgr), b"\x1b[?1006l\x1b[?1015h");
+    }
+
+    #[test]
+    fn replacement_character_survives_in_osc_extras() {
+        let base = drawn(b"");
+
+        let mut osc0 = base.clone();
+        osc0.draw("\x1b]0;bad\u{fffd}title\x07".as_bytes());
+        assert_eq!(
+            osc0.extras.icon.as_deref(),
+            Some("bad\u{fffd}title".as_bytes())
+        );
+        assert_eq!(
+            osc0.extras.title.as_deref(),
+            Some("bad\u{fffd}title".as_bytes())
+        );
+        assert_eq!(osc0.since(&base), "\x1b]0;bad\u{fffd}title\x07".as_bytes());
+
+        let mut osc1 = base.clone();
+        osc1.draw("\x1b]1;ic\u{fffd}on\x07".as_bytes());
+        assert_eq!(osc1.extras.icon.as_deref(), Some("ic\u{fffd}on".as_bytes()));
+        assert_eq!(osc1.since(&base), "\x1b]1;ic\u{fffd}on\x07".as_bytes());
+
+        let mut osc2 = base.clone();
+        osc2.draw("\x1b]2;a;\u{fffd};b\x07".as_bytes());
+        assert_eq!(
+            osc2.extras.title.as_deref(),
+            Some("a;\u{fffd};b".as_bytes())
+        );
+        assert_eq!(osc2.since(&base), "\x1b]2;a;\u{fffd};b\x07".as_bytes());
+
+        // Valid base64 OSC 52 payload (including base64 of U+FFFD = "77+9") round-trips,
+        // and callback restoration converts any REPLACEMENT placeholder back to U+FFFD.
+        let mut osc52 = base.clone();
+        osc52.draw(b"\x1b]52;c;77+9\x07");
+        assert_eq!(osc52.since(&base), b"\x1b]52;c;77+9\x07");
+
+        let mut extras = Extras::default();
+        let mut screen = Parser::default().screen().clone();
+        let encoded = format!("clip{REPLACEMENT}data");
+        vt100::Callbacks::copy_to_clipboard(
+            &mut extras,
+            &mut screen,
+            format!("c{REPLACEMENT}").as_bytes(),
+            encoded.as_bytes(),
+        );
+        assert_eq!(
+            extras.clipboard,
+            Some(Clipboard {
+                selection: Arc::from("c\u{fffd}".as_bytes()),
+                data: Arc::from("clip\u{fffd}data".as_bytes()),
+            })
+        );
+    }
+
+    #[test]
+    fn extras_clone_shares_payload_storage() {
+        let big = format!("\x1b]52;c;{}\x07", "AAAA".repeat(1024));
+        let a = drawn(big.as_bytes());
+        let b = a.clone();
+        let clip_a = a.extras.clipboard.as_ref().unwrap();
+        let clip_b = b.extras.clipboard.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&clip_a.selection, &clip_b.selection));
+        assert!(Arc::ptr_eq(&clip_a.data, &clip_b.data));
+    }
+
+    #[test]
+    fn resize_caps_total_cells_while_preserving_large_terminals() {
+        let mut display = Display::default();
+        display.resize(400.try_into().unwrap(), 200.try_into().unwrap());
+        assert_eq!(display.size(), (400, 200));
+
+        display.resize(1000.try_into().unwrap(), 1000.try_into().unwrap());
+        let (cols, rows) = display.size();
+        assert!(u32::from(cols) * u32::from(rows) <= MAX_CELLS);
+        assert!(cols > 100 && rows > 100);
+    }
+
+    #[test]
+    fn resize_diff_does_not_duplicate_input_modes() {
+        let shown = drawn(b"\x1b[?25l\x1b[?2004h\x1b[31mhi");
+        let mut next = shown.clone();
+        next.resize(100.try_into().unwrap(), 30.try_into().unwrap());
+        next.draw(b"\x1b[?1002h\x1b[?1006h");
+
+        let diff = String::from_utf8(next.since(&shown)).unwrap();
+        // Bracketed paste was already on in `shown`, so it must not be re-emitted.
+        assert!(!diff.contains("\x1b[?2004h"), "{diff:?}");
+        // Newly enabled mouse modes appear exactly once.
+        assert_eq!(diff.matches("\x1b[?1002h").count(), 1, "{diff:?}");
+        assert_eq!(diff.matches("\x1b[?1006h").count(), 1, "{diff:?}");
+
+        let mut terminal = shown.clone();
+        terminal.resize(100.try_into().unwrap(), 30.try_into().unwrap());
+        terminal.draw(diff.as_bytes());
+        assert_eq!(
+            terminal.screen.state_formatted(),
+            next.screen.state_formatted()
+        );
     }
 
     #[test]
